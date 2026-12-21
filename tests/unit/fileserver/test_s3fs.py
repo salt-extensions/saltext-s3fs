@@ -1,4 +1,5 @@
 import os
+from unittest.mock import patch
 
 import boto3
 import pytest
@@ -174,6 +175,57 @@ def test_cache_round_trip(bucket):
     cache_file = s3fs._get_buckets_cache_filename()
     s3fs._write_buckets_cache_file(metadata, cache_file)
     assert s3fs._read_buckets_cache_file(cache_file) == metadata
+
+
+@pytest.fixture
+def s3fs_opts(bucket, tmp_path):
+    s3fs.__opts__ = {
+        "cachedir": str(tmp_path),
+        "s3.buckets": {"base": [bucket]},
+        "s3.location": "us-east-1",
+        "s3.s3_cache_expire": -1,
+    }
+
+
+def test_paginated_list_with_headers_after_the_objects(bucket, s3fs_opts):
+    """
+    Ceph RADOS Gateway returns headers after the objects, so the last item
+    of a page is not an object and has no Key.
+    """
+    pages = {
+        "": [
+            {"IsTruncated": "true"},
+            {"Key": "a.sls"},
+            {"Key": "b.sls"},
+            {"NextMarker": "b.sls"},
+        ],
+        "b.sls": [{"IsTruncated": "false"}, {"Key": "c.sls"}, {"Marker": "b.sls"}],
+    }
+
+    def query(params, **kwargs):
+        return pages[params["marker"]]
+
+    with patch.object(salt.utils.s3, "query", query):
+        metadata = s3fs._refresh_buckets_cache_file(s3fs._get_buckets_cache_filename())
+
+    files = [item["Key"] for item in metadata["base"][0][bucket] if "Key" in item]
+    assert files == ["a.sls", "b.sls", "c.sls"]
+
+
+def test_truncated_list_without_objects(bucket, s3fs_opts):
+    """
+    Without objects there is no marker for the next page, so the list ends there.
+    """
+    calls = []
+
+    def query(params, **kwargs):
+        calls.append(params["marker"])
+        return [{"IsTruncated": "true"}]
+
+    with patch.object(salt.utils.s3, "query", query):
+        s3fs._refresh_buckets_cache_file(s3fs._get_buckets_cache_filename())
+
+    assert calls == [""]
 
 
 def test_ignore_pickle_load_exceptions():
